@@ -86,7 +86,7 @@ int main(int argc, char **argv)
         }
         memcpy(line, to_client->data, len);
         line[len] = '\0';
-        must_sem_post(s1_free);           /* слот свободен, server может писать */
+        must_sem_post(s1_free);          
 
         size_t check_len = len;
         if (check_len > 0 && line[check_len - 1] == '\n') check_len--;
