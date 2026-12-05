@@ -11,19 +11,19 @@
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
-#include <sys/file.h>
 
 #define MAX_CLIENTS 128
 #define BUF 4096
 #define NAME_LEN 32
 #define HIST_FILE "history.log"
-#define MAX_OUT (8u * 1024 * 1024) 
 #define USERS_FILE "users.txt"
 #define MAX_USERS 1024
+#define MAX_OUT (8u * 1024 * 1024) 
 
 typedef struct {
     int fd;
@@ -32,7 +32,7 @@ typedef struct {
     size_t len;
     char *out;
     size_t out_cap, out_len, out_off;
-    int closing; 
+    int closing;
     int dead;    
 } client_t;
 
@@ -51,7 +51,7 @@ static void flush_client(client_t *c) {
         ssize_t w = send(c->fd, c->out + c->out_off, c->out_len - c->out_off, MSG_NOSIGNAL);
         if (w < 0) {
             if (errno == EINTR) continue;
-            if (errno == EAGAIN || errno == EWOULDBLOCK) break;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) break; 
             c->dead = 1;
             return;
         }
@@ -63,7 +63,7 @@ static void flush_client(client_t *c) {
 static void enqueue(client_t *c, const char *d, size_t n) {
     if (c->dead) return;
     size_t pend = pending(c);
-    if (pend + n > MAX_OUT) { c->dead = 1; return; } 
+    if (pend + n > MAX_OUT) { c->dead = 1; return; } /* клиент не успевает читать */
     if (c->out_off > 0 && c->out_len + n > c->out_cap) {
         memmove(c->out, c->out + c->out_off, pend);
         c->out_off = 0;
@@ -72,7 +72,7 @@ static void enqueue(client_t *c, const char *d, size_t n) {
     if (c->out_len + n > c->out_cap) {
         size_t nc = c->out_cap ? c->out_cap : 1024;
         while (nc < c->out_len + n) nc *= 2;
-        char *p = (char *)realloc(c->out, nc);
+        char *p = realloc(c->out, nc);
         if (!p) { c->dead = 1; return; }
         c->out = p;
         c->out_cap = nc;
@@ -101,6 +101,10 @@ static client_t *find_user(const char *name) {
     return NULL;
 }
 
+static int file_mutex = -1;
+static void mutex_lock(void)   { while (flock(file_mutex, LOCK_EX) < 0 && errno == EINTR); }
+static void mutex_unlock(void) { flock(file_mutex, LOCK_UN); }
+
 static void history_append(const char *from, const char *to, const char *text) {
     char line[BUF + 128];
     int n = snprintf(line, sizeof line, "%ld\t%s\t%s\t%s\n", (long)time(NULL), from, to, text);
@@ -108,19 +112,21 @@ static void history_append(const char *from, const char *to, const char *text) {
     if ((size_t)n >= sizeof line) { n = sizeof line - 1; line[n - 1] = '\n'; }
     int fd = open(HIST_FILE, O_WRONLY | O_APPEND | O_CREAT, 0644);
     if (fd < 0) return;
+    mutex_lock();
     ssize_t w = write(fd, line, (size_t)n);
     (void)w;
+    mutex_unlock();
     close(fd);
 }
 
 typedef struct { long ts; char *from, *to, *text; } entry_t;
 
-static char *history_load(size_t *out_len) {
-    int fd = open(HIST_FILE, O_RDONLY);
+static char *read_file(const char *path, size_t *out_len) {
+    int fd = open(path, O_RDONLY);
     if (fd < 0) return NULL;
     struct stat st;
     if (fstat(fd, &st) < 0) { close(fd); return NULL; }
-    char *b = (char *)malloc((size_t)st.st_size + 1);
+    char *b = malloc((size_t)st.st_size + 1);
     if (!b) { close(fd); return NULL; }
     size_t got = 0;
     while (got < (size_t)st.st_size) {
@@ -146,11 +152,13 @@ static void print_entry(client_t *c, const entry_t *e) {
 
 static void history_query(client_t *c, const char *peer, const char *needle, int limit) {
     size_t len;
-    char *buf = history_load(&len);
+    mutex_lock();
+    char *buf = read_file(HIST_FILE, &len);
+    mutex_unlock();
     if (!buf) { reply(c, "HISTORY empty"); reply(c, "END"); return; }
 
     size_t cap = 256, cnt = 0;
-    entry_t *all = (entry_t *)malloc(cap * sizeof *all);
+    entry_t *all = malloc(cap * sizeof *all);
     if (!all) { free(buf); reply(c, "ERR out of memory"); return; }
     char *p = buf;
     while (p < buf + len) {
@@ -195,7 +203,7 @@ static int valid_name(const char *s) {
         if (!isalnum((unsigned char)*s) && *s != '_') return 0;
     return 1;
 }
-// для сохранения пользователей
+
 static char registered[MAX_USERS][NAME_LEN + 1];
 static size_t nregistered;
 
@@ -205,47 +213,51 @@ static int is_registered(const char *name) {
     return 0;
 }
 
-static void users_load(void) {
-    int fd = open(USERS_FILE, O_RDONLY);
-    if (fd < 0) return; 
-    struct stat st;
-    if (fstat(fd, &st) < 0) { close(fd); return; }
-    char *buf = (char *)malloc((size_t)st.st_size + 1);
-    if (!buf) { close(fd); return; }
-    size_t got = 0;
-    while (got < (size_t)st.st_size) {
-        ssize_t r = read(fd, buf + got, (size_t)st.st_size - got);
-        if (r < 0 && errno == EINTR) continue;
-        if (r <= 0) break;
-        got += (size_t)r;
-    }
-    buf[got] = 0;
-    close(fd);
-
+static void users_parse(char *buf, size_t len) {
     char *p = buf;
-    while (p < buf + got) {
-        char *nl = (char *)memchr(p, '\n', (size_t)(buf + got - p));
-        if (nl) *nl = 0; else nl = buf + got;
+    while (p < buf + len) {
+        char *nl = (char *)memchr(p, '\n', (size_t)(buf + len - p));
+        if (nl) *nl = 0; else nl = buf + len; 
         size_t ll = strlen(p);
         if (ll && p[ll - 1] == '\r') p[ll - 1] = 0;
         if (valid_name(p) && !is_registered(p) && nregistered < MAX_USERS)
             strcpy(registered[nregistered++], p);
         p = nl + 1;
     }
+}
+
+static void users_load(void) {
+    size_t len;
+    char *buf = read_file(USERS_FILE, &len);
+    if (!buf) return;
+    users_parse(buf, len);
     free(buf);
 }
 
 static int register_user(const char *name) {
-    if (nregistered >= MAX_USERS) return -1;
-    int fd = open(USERS_FILE, O_WRONLY | O_APPEND | O_CREAT, 0644);
-    if (fd < 0) return -1;
-    char line[NAME_LEN + 2];
-    int n = snprintf(line, sizeof line, "%s\n", name);
-    ssize_t w = write(fd, line, (size_t)n);
-    close(fd);
-    if (w != n) return -1;
-    strcpy(registered[nregistered++], name);
-    return 0;
+    int rc = -1;
+    mutex_lock();
+    users_load();                      
+    if (is_registered(name)) rc = 1;
+    else if (nregistered < MAX_USERS) {
+        int fd = open(USERS_FILE, O_WRONLY | O_APPEND | O_CREAT, 0644);
+        if (fd >= 0) {
+            char line[NAME_LEN + 2];
+            int n = snprintf(line, sizeof line, "%s\n", name);
+            if (write(fd, line, (size_t)n) == n) { strcpy(registered[nregistered++], name); rc = 0; }
+            close(fd);
+        }
+    }
+    mutex_unlock();
+    return rc;
+}
+
+static int user_exists(const char *name) {
+    if (is_registered(name)) return 1;
+    mutex_lock();
+    users_load();
+    mutex_unlock();
+    return is_registered(name);
 }
 
 static int handle_line(client_t *c, char *line) {
@@ -257,11 +269,10 @@ static int handle_line(client_t *c, char *line) {
         if (c->name[0]) { reply(c, "ERR already logged in"); return 0; }
         if (!valid_name(arg)) { reply(c, "ERR bad login (a-z, 0-9, _, up to %d)", NAME_LEN); return 0; }
         if (find_user(arg)) { reply(c, "ERR login taken"); return 0; }
-        int fresh = !is_registered(arg);
+        int fresh = !user_exists(arg);
         if (fresh && register_user(arg) < 0) { reply(c, "ERR cannot register user"); return 0; }
         strcpy(c->name, arg);
         reply(c, fresh ? "OK registered and logged in as %s" : "OK welcome back, %s", c->name);
-        return 0;
         return 0;
     }
     if (!c->name[0]) { reply(c, "ERR login first"); return 0; }
@@ -273,7 +284,7 @@ static int handle_line(client_t *c, char *line) {
         while (*text == ' ') text++;
         if (!*text) { reply(c, "ERR empty message"); return 0; }
         if (!valid_name(arg)) { reply(c, "ERR bad recipient"); return 0; }
-        if (!is_registered(arg)) { reply(c, "ERR no such user '%s' (see /users)", arg); return 0; }
+        if (!user_exists(arg)) { reply(c, "ERR no such user '%s' (see /users)", arg); return 0; }
         history_append(c->name, arg, text);
         client_t *to = find_user(arg);
         if (to) {
@@ -300,11 +311,16 @@ static int handle_line(client_t *c, char *line) {
                 strcat(list, clients[i].name);
             }
         reply(c, "%s", list);
+    } else if (!strcasecmp(cmd, "USERS")) {
+        mutex_lock(); users_load(); mutex_unlock();
+        for (size_t i = 0; i < nregistered; i++)
+            reply(c, "%s [%s]", registered[i], find_user(registered[i]) ? "online" : "offline");
+        reply(c, "END (%zu)", nregistered);
     } else if (!strcasecmp(cmd, "QUIT")) {
         reply(c, "BYE");
         return -1;
     } else {
-        reply(c, "ERR unknown command (msg, history, search, who, quit)");
+        reply(c, "ERR unknown command (msg, history, search, users, who, quit)");
     }
     return 0;
 }
@@ -326,22 +342,32 @@ int main(int argc, char **argv) {
     char lockpath[64];
     snprintf(lockpath, sizeof lockpath, "/tmp/messenger_%d.lock", port);
     int lockfd = open(lockpath, O_RDWR | O_CREAT, 0644);
-    if (lockfd < 0 || flock(lockfd, LOCK_EX | LOCK_NB) < 0) {
-        fprintf(stderr, "server on port %d is already running\n", port);
+    if (lockfd < 0) { perror("open lock file"); return 1; }
+    if (flock(lockfd, LOCK_EX | LOCK_NB) < 0) {
+        if (errno == EWOULDBLOCK) fprintf(stderr, "server on port %d is already running\n", port);
+        else perror("flock");
         return 1;
     }
-    users_load();
+
+    file_mutex = open("/tmp/messenger_files.lock", O_RDWR | O_CREAT, 0644);
+    if (file_mutex < 0) { perror("open mutex file"); return 1; }
+    mutex_lock(); users_load(); mutex_unlock();
+
     int ls = socket(AF_INET, SOCK_STREAM, 0);
     if (ls < 0) { perror("socket"); return 1; }
     int one = 1;
     setsockopt(ls, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
     struct sockaddr_in a = { .sin_family = AF_INET, .sin_port = htons((uint16_t)port),
                              .sin_addr.s_addr = htonl(INADDR_ANY) };
-    if (bind(ls, (struct sockaddr *)&a, sizeof a) < 0) { perror("bind"); return 1; }
+    if (bind(ls, (struct sockaddr *)&a, sizeof a) < 0) {
+        if (errno == EADDRINUSE) fprintf(stderr, "port %d already in use\n", port);
+        else perror("bind");
+        return 1;
+    }
     if (listen(ls, 16) < 0) { perror("listen"); return 1; }
     if (set_nonblock(ls) < 0) { perror("fcntl"); return 1; }
     for (int i = 0; i < MAX_CLIENTS; i++) clients[i].fd = -1;
-    fprintf(stderr, "server listening on port %d\n", port);
+    fprintf(stderr, "server listening on port %d, %zu registered users\n", port, nregistered);
 
     for (;;) {
         for (int i = 0; i < MAX_CLIENTS; i++)
