@@ -195,7 +195,7 @@ static int valid_name(const char *s) {
         if (!isalnum((unsigned char)*s) && *s != '_') return 0;
     return 1;
 }
-
+// для сохранения пользователей
 static char registered[MAX_USERS][NAME_LEN + 1];
 static size_t nregistered;
 
